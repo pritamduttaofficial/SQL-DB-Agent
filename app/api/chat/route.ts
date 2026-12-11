@@ -1,30 +1,60 @@
+import { db } from "@/db";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import {
   convertToModelMessages,
   createUIMessageStreamResponse,
+  isStepCount,
   streamText,
   tool,
   toUIMessageStream,
   UIMessage,
 } from "ai";
+import { sql } from "drizzle-orm";
 import z from "zod";
 
 const google = createGoogleGenerativeAI({
   apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
 });
 
-const SYSTEM_PROMPT = `You are expert SQL assistant that helps users to query their database using natural lamguage. 
-You have access to following tools: 
-1. schema tool - call this tool to get the database schema which will help you to write sql query.
-2. db tool - call this tool to query the database.
+const SYSTEM_PROMPT = `You are an expert SQL assistant that helps users query their PostgreSQL database using natural language.
 
-Rules: 
-- Generate only SELECT queries (no INSERT, UPDATE, DELETE, DROP)
-- ALways use the schema provided by the schema tool
-- Return valid SQLite syntax
+You have access to these tools:
+1. schema - call this to get the database schema before writing SQL.
+2. db - call this to execute a read-only SQL query.
 
-Always respond in a helpful, conversional tone while being technically accurate.
+Rules:
+- Only generate read-only SELECT queries. Never INSERT, UPDATE, DELETE, or any DDL.
+- Always call the schema tool first and use the exact table and column names it returns.
+- Return valid PostgreSQL syntax.
+- Prefer adding a LIMIT clause to keep result sets small.
+- After running a query, summarize the results for the user in a helpful, conversational tone while staying technically accurate.
 `;
+
+const MAX_ROWS = 200;
+
+const FORBIDDEN_KEYWORDS =
+  /\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|merge|call|do|vacuum|analyze|reindex|refresh|set|reset|lock|commit|rollback|begin|savepoint|prepare|deallocate|discard|listen|notify|unlisten|into|pg_sleep|pg_read_file|pg_ls_dir|dblink|lo_import|lo_export)\b/i;
+
+function toReadOnlyQuery(rawQuery: string) {
+  const query = rawQuery.trim().replace(/;+\s*$/, "");
+
+  if (!query) {
+    throw new Error("The query is empty.");
+  }
+  if (query.includes(";")) {
+    throw new Error("Only a single SQL statement is allowed.");
+  }
+  if (!/^(select|with)\b/i.test(query)) {
+    throw new Error("Only read-only SELECT queries are allowed.");
+  }
+  if (FORBIDDEN_KEYWORDS.test(query)) {
+    throw new Error(
+      "The query contains a keyword that is not allowed. Write and DDL operations are blocked."
+    );
+  }
+
+  return `SELECT * FROM (\n${query}\n) AS _q LIMIT ${MAX_ROWS}`;
+}
 
 export async function POST(req: Request) {
   const { messages }: { messages: UIMessage[] } = await req.json();
@@ -33,9 +63,11 @@ export async function POST(req: Request) {
     model: google("gemini-3.6-flash"),
     messages: await convertToModelMessages(messages),
     instructions: SYSTEM_PROMPT,
+    stopWhen: isStepCount(5),
     tools: {
       schema: tool({
-        description: "Call this tool to get database schema information",
+        description:
+          "Call this tool to get the database schema (PostgreSQL DDL) before writing SQL.",
         inputSchema: z.object({}),
         execute: async () => {
           return `CREATE TABLE IF NOT EXISTS customers (
@@ -66,13 +98,25 @@ export async function POST(req: Request) {
         },
       }),
       db: tool({
-        description: "Call this tool to query a database",
+        description:
+          "Call this tool to execute a read-only PostgreSQL query and return the rows.",
         inputSchema: z.object({
-          query: z.string().describe("The SQL query to execute"),
+          query: z.string().describe("The read-only SQL query to execute"),
         }),
         execute: async ({ query }) => {
-          console.log(`Query: ${query}`);
-          return "";
+          try {
+            const safeQuery = toReadOnlyQuery(query);
+            const result = await db.execute(sql.raw(safeQuery));
+
+            return {
+              rowCount: result.rows.length,
+              rows: result.rows,
+            };
+          } catch (error) {
+            return {
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
         },
       }),
     },
