@@ -34,6 +34,37 @@ export async function POST(req: Request) {
     messages: await convertToModelMessages(messages),
     instructions: SYSTEM_PROMPT,
     tools: {
+      schema: tool({
+        description: "Call this tool to get database schema information",
+        inputSchema: z.object({}),
+        execute: async () => {
+          return `CREATE TABLE IF NOT EXISTS customers (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                );
+
+                CREATE TABLE IF NOT EXISTS products (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    price NUMERIC(10, 2) NOT NULL,
+                    stock INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    id SERIAL PRIMARY KEY,
+                    customer_id INTEGER NOT NULL
+                        REFERENCES customers(id),
+                    product_id INTEGER NOT NULL
+                        REFERENCES products(id),
+                    quantity INTEGER NOT NULL,
+                    total NUMERIC(10, 2) NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                );`;
+        },
+      }),
       db: tool({
         description: "Call this tool to query a database",
         inputSchema: z.object({
